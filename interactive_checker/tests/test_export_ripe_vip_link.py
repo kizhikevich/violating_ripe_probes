@@ -79,17 +79,51 @@ class VipExporterTests(unittest.TestCase):
     def test_dont_count_same_root_letter_twice(self):
         self.assertIsNone(vip.evidence_for_day(probe(details=[violation("A"), violation("A")])))
 
-    def test_latest_qualifying_day_reports_disputed_coordinates(self):
+    def test_lowest_rtt_day_and_first_qualifying_day_are_separate(self):
+        self.save_day("2026-10-01", {"15": probe()})
+        # A higher-excess but slower RTT must lose to the lower RTT.
+        evidence = [violation("A", rtt=0.525, distance=404.16, excess=351.70),
+                    violation("J", rtt=1.234, distance=999.0, excess=875.68)]
+        self.save_day("2026-10-02", {"15": probe(details=evidence)})
+        self.save_day("2026-10-03", {"15": probe()})
+        rows, _, _ = vip.build_feed(self.data, date(2026, 10, 1), date(2026, 10, 3))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["date_detected"], int(datetime(2026, 10, 2, tzinfo=timezone.utc).timestamp()))
+        self.assertEqual(rows[0]["description"],
+                         "Probe reports the lowest RTT of 0.525ms to a server at site Hamburg "
+                         "on October 2, 2026 (UTC). With a 100km error radius, "
+                         "a 0.525ms RTT is unlikely to correspond to a ~404.16km physical separation. "
+                         "Probe began reporting unlikely RTTs on October 1, 2026 (UTC).")
+
+    def test_two_days_required_at_latest_location(self):
         self.save_day("2026-10-01", {"15": probe(lat=49.11, lon=8.42)})
         newest_evidence = [violation("A", rtt=1.234, distance=555.22),
                            violation("J", rtt=1.234, distance=555.22)]
-        self.save_day("2026-10-02", {"15": probe(lat=-33.4205, lon=-70.5985, details=newest_evidence)})
+        moved = probe(lat=-33.4205, lon=-70.5985, details=newest_evidence)
+        self.save_day("2026-10-02", {"15": moved})
         rows, _, _ = vip.build_feed(self.data, date(2026, 10, 1), date(2026, 10, 2))
+        self.assertEqual(rows, [])
+        self.save_day("2026-10-03", {"15": moved})
+        rows, _, _ = vip.build_feed(self.data, date(2026, 10, 1), date(2026, 10, 3))
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0]["lat"], rows[0]["lon"]), (-33.4205, -70.5985))
         self.assertIn("1.234ms", rows[0]["description"])
-        self.assertIn("~555.22km", rows[0]["description"])
-        self.assertEqual(rows[0]["date_detected"], int(datetime(2026, 10, 1, tzinfo=timezone.utc).timestamp()))
+        self.assertEqual(rows[0]["date_detected"], int(datetime(2026, 10, 2, tzinfo=timezone.utc).timestamp()))
+        self.assertIn("began reporting unlikely RTTs on October 2", rows[0]["description"])
+
+    def test_corrected_location_drops_previous_violations(self):
+        self.save_day("2026-10-01", {"15": probe()})
+        self.save_day("2026-10-02", {"15": probe()})
+        self.save_day("2026-10-03", {"15": probe(False, [], lat=1, lon=2)})
+        rows, _, _ = vip.build_feed(self.data, date(2026, 10, 1), date(2026, 10, 3))
+        self.assertEqual(rows, [])
+
+    def test_ignore_lower_rtt_that_does_not_violate(self):
+        details = [violation("A"), violation("J"), violation("B", rtt=0.01, distance=2, excess=1)]
+        self.save_day("2026-10-01", {"15": probe(details=details)})
+        self.save_day("2026-10-02", {"15": probe(details=details)})
+        rows, _, _ = vip.build_feed(self.data, date(2026, 10, 1), date(2026, 10, 2))
+        self.assertIn("0.949ms", rows[0]["description"])
 
     def test_missing_reported_coordinates_fail_instead_of_null(self):
         self.save_day("2026-10-01", {"15": probe()})
@@ -104,7 +138,7 @@ class VipExporterTests(unittest.TestCase):
             vip.build_feed(self.data, date(2026, 10, 1), date(2026, 10, 2))
 
     def test_zero_reported_coordinates_are_valid(self):
-        self.save_day("2026-10-01", {"15": probe()})
+        self.save_day("2026-10-01", {"15": probe(lat=0, lon=0)})
         self.save_day("2026-10-02", {"15": probe(lat=0, lon=0)})
         rows, _, _ = vip.build_feed(self.data, date(2026, 10, 1), date(2026, 10, 2))
         self.assertEqual((rows[0]["lat"], rows[0]["lon"]), (0.0, 0.0))
@@ -117,7 +151,7 @@ class VipExporterTests(unittest.TestCase):
 
     def test_source_site_fallback(self):
         sample = violation("F", hostname="arbitrary.example.org")
-        self.assertIn("site near (53.631, 10.006)", vip.description_for(sample))
+        self.assertIn("site near (53.631, 10.006)", vip.description_for(sample, date(2026, 10, 1), date(2026, 10, 1)))
 
 
 if __name__ == "__main__":
