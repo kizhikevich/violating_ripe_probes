@@ -12,7 +12,10 @@ lat/lon fields intentionally contain those disputed RIPE Atlas *reported*
 coordinates, matching the latest observed reported location. Evidence must
 qualify on at least two UTC days at that location within the release window.
 The description uses the smallest violating daily RTT at that location and
-date_detected is midnight UTC on the day of that RTT.
+date_detected is midnight UTC on the day of that RTT. The first violation
+date in the description is the earliest qualifying day in the retained
+daily JSON archive at the same reported coordinates, including prior
+release windows.
 """
 
 from __future__ import annotations
@@ -144,6 +147,9 @@ def evidence_for_day(record: dict) -> dict | None:
     for violation in violations:
         if not isinstance(violation, dict):
             continue
+        # Never let the known mislocated instance qualify historical evidence.
+        if str(violation.get("hostname") or "").strip().lower().rstrip(".") == "s1.ccp":
+            continue
         root = str(violation.get("root") or "").upper().strip()
         excess = finite_number(violation.get("excess_km"))
         rtt = finite_number(violation.get("rtt_ms"))
@@ -191,6 +197,47 @@ def description_for(evidence: dict, evidence_day: date, first_day: date) -> str:
         f"to correspond to a ~{distance:.2f}km physical separation. "
         f"Probe began reporting unlikely RTTs on {human_date(first_day)}."
     )
+
+
+def historical_first_days(data_dir: Path, before: date, candidates: dict) -> dict:
+    """Find historical first qualifying days for current probe/location pairs.
+
+    Scan the existing checked-out daily files in date order. Do not use older
+    ID-only lists as measurement dates or as proof of coordinates.
+    Missing historical dates are naturally absent; index.json is not a daily
+    file. No state needs to be committed and backfilled files are picked up
+    automatically at the next release.
+    """
+    remaining = dict(candidates)
+    first = {}
+    for path in sorted(data_dir.glob("????-??-??.json")):
+        try:
+            day = date.fromisoformat(path.stem)
+        except ValueError:
+            continue
+        if day >= before or not remaining:
+            break
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if payload.get("date") != day.isoformat():
+            raise ValueError(f"Date mismatch in {path}")
+        probes = payload.get("probes")
+        if not isinstance(probes, dict):
+            raise ValueError(f"Missing probes dictionary in {path}")
+        for probe_id, position in list(remaining.items()):
+            record = probes.get(str(probe_id))
+            if not isinstance(record, dict):
+                continue
+            if record.get("flags", {}).get("100_2") is not True:
+                continue
+            if reported_coordinates(probe_id, day, record) != position:
+                continue
+            if evidence_for_day(record) is None:
+                # Historical flags may predate instance exclusions. Require
+                # qualifying detailed observations under the current rules.
+                continue
+            first[probe_id] = day
+            del remaining[probe_id]
+    return first
 
 
 def build_feed(data_dir: Path, start: date, end: date):
@@ -250,13 +297,22 @@ def build_feed(data_dir: Path, start: date, end: date):
         )
 
     rows = []
+    qualifying = {}
     for probe_id, observations in sorted(events.items()):
         # Only report a location with two independently qualifying days.
         position = latest_locations[probe_id]
         at_position = [item for item in observations if item[2] == position]
         if len(at_position) < MINIMUM_DISTINCT_DAYS:
             continue
-        first_day = at_position[0][0]
+        qualifying[probe_id] = at_position
+
+    # Only historical dates affect the first-violation sentence. The current
+    # period still independently supplies two qualifying days and lowest RTT.
+    prior_first = historical_first_days(
+        data_dir, start, {pid: latest_locations[pid] for pid in qualifying}
+    )
+    for probe_id, at_position in qualifying.items():
+        first_day = prior_first.get(probe_id, at_position[0][0])
         # Across qualifying days, minimize RTT and pick the earlier day on ties.
         evidence_day, evidence, (latitude, longitude) = min(
             at_position, key=lambda item: (float(item[1]["rtt_ms"]), item[0], evidence_key(item[1]))
