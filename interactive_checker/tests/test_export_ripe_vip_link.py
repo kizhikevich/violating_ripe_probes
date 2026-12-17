@@ -125,6 +125,33 @@ class VipExporterTests(unittest.TestCase):
         rows, _, _ = vip.build_feed(self.data, date(2026, 10, 1), date(2026, 10, 2))
         self.assertIn("0.949ms", rows[0]["description"])
 
+    def test_historical_first_day_does_not_change_current_rtt_or_eligibility(self):
+        self.save_day("2026-09-25", {"15": probe(lat=1, lon=2)})
+        # Earlier evidence at a different reported location must be ignored.
+        self.save_day("2026-09-26", {"15": probe(False)})
+        early = [violation("A", rtt=0.100), violation("J", rtt=0.100)]
+        self.save_day("2026-09-27", {"15": probe(details=early), "28": probe()})
+        self.save_day("2026-09-28", {"15": probe(), "28": probe()})
+        self.save_day("2026-10-01", {"15": probe(), "28": probe()})
+        self.save_day("2026-10-02", {"15": probe()})
+        self.save_day("2026-10-03", {"15": probe(details=early)})
+        # A historical two-day violator with only one current day cannot enter.
+        rows, available, missing = vip.build_feed(self.data, date(2026, 10, 1), date(2026, 10, 2))
+        self.assertEqual([r["probe"] for r in rows], [15])
+        self.assertEqual(len(available), 2)
+        self.assertEqual(missing, [])
+        self.assertEqual(rows[0]["date_detected"], int(datetime(2026, 10, 1, tzinfo=timezone.utc).timestamp()))
+        self.assertIn("0.949ms", rows[0]["description"])
+        self.assertIn("began reporting unlikely RTTs on September 27, 2026", rows[0]["description"])
+
+    def test_historical_excluded_instance_cannot_establish_first_day(self):
+        excluded = [violation("I", hostname="s1.ccp"), violation("A")]
+        self.save_day("2026-09-26", {"15": probe(details=excluded)})
+        self.save_day("2026-10-01", {"15": probe()})
+        self.save_day("2026-10-02", {"15": probe()})
+        rows, _, _ = vip.build_feed(self.data, date(2026, 10, 1), date(2026, 10, 2))
+        self.assertIn("began reporting unlikely RTTs on October 1, 2026", rows[0]["description"])
+
     def test_missing_reported_coordinates_fail_instead_of_null(self):
         self.save_day("2026-10-01", {"15": probe()})
         self.save_day("2026-10-02", {"15": probe(lat=None)})
