@@ -9,7 +9,10 @@ existing 100km-buffer, >=2-distinct-letters-on-a-day rule.
 The measurements demonstrate inconsistency with the *reported* probe
 location; they do NOT establish the probe's real coordinates. The JSONL
 lat/lon fields intentionally contain those disputed RIPE Atlas *reported*
-coordinates, taken from the last qualifying measurement day in the period.
+coordinates, matching the latest observed reported location. Evidence must
+qualify on at least two UTC days at that location within the release window.
+The description uses the smallest violating daily RTT at that location and
+date_detected is midnight UTC on the day of that RTT.
 """
 
 from __future__ import annotations
@@ -117,8 +120,14 @@ def site_label(violation: dict) -> str:
     return "an unspecified location"
 
 
+def evidence_key(violation: dict):
+    # Lowest RTT first; for equal RTT choose larger excess, then root/hostname.
+    return (float(violation["rtt_ms"]), -float(violation["excess_km"]),
+            str(violation["root"]).upper(), str(violation.get("hostname") or ""))
+
+
 def evidence_for_day(record: dict) -> dict | None:
-    """Pick the clearest individual observation from a qualifying day.
+    """Pick the lowest violating RTT from a qualifying day.
 
     A day counts only with 2 distinct letters showing excess > 100 km.
     Validate detailed evidence in addition to the summary flag to avoid
@@ -144,11 +153,11 @@ def evidence_for_day(record: dict) -> dict | None:
         if excess <= BUFFER_KM or rtt < 0 or distance < 0:
             continue
         previous = by_letter.get(root)
-        if previous is None or excess > finite_number(previous["excess_km"]):
+        if previous is None or evidence_key(violation) < evidence_key(previous):
             by_letter[root] = violation
     if len(by_letter) < 2:
         return None
-    return max(by_letter.values(), key=lambda value: finite_number(value["excess_km"]))
+    return min(by_letter.values(), key=evidence_key)
 
 
 def reported_coordinates(probe_id: int, day: date, record: dict) -> tuple[float, float]:
@@ -167,14 +176,20 @@ def reported_coordinates(probe_id: int, day: date, record: dict) -> tuple[float,
     return lat, lon
 
 
-def description_for(evidence: dict) -> str:
+def human_date(day: date) -> str:
+    return f"{day:%B} {day.day}, {day.year} (UTC)"
+
+
+def description_for(evidence: dict, evidence_day: date, first_day: date) -> str:
     rtt = float(evidence["rtt_ms"])
     distance = float(evidence["distance_km"])
     site = site_label(evidence)
     return (
-        f"Probe reports a {rtt:.3f}ms RTT to a server at site {site}. "
+        f"Probe reports the lowest RTT of {rtt:.3f}ms to a server at site {site} "
+        f"on {human_date(evidence_day)}. "
         f"With a 100km error radius, a {rtt:.3f}ms RTT is unlikely "
-        f"to correspond to a ~{distance:.2f}km physical separation."
+        f"to correspond to a ~{distance:.2f}km physical separation. "
+        f"Probe began reporting unlikely RTTs on {human_date(first_day)}."
     )
 
 
@@ -182,6 +197,7 @@ def build_feed(data_dir: Path, start: date, end: date):
     # Each probe counts once per *UTC day*. The 2-letter condition is already
     # required independently on each qualifying day.
     events = {}
+    latest_locations = {}
     available, missing, inconsistent = [], [], []
     for day in iter_dates(start, end):
         path = data_dir / f"{day.isoformat()}.json"
@@ -205,13 +221,24 @@ def build_feed(data_dir: Path, start: date, end: date):
             flags = record.get("flags")
             if not isinstance(flags, dict) or "100_2" not in flags:
                 raise ValueError(f"Missing 100_2 flag for probe {key} in {path}")
+            # A later coordinate correction must supersede earlier evidence.
+            # Non-qualifying records can have missing metadata; retain the
+            # latest valid reported coordinates in that case.
+            try:
+                position = reported_coordinates(probe_id, day, record)
+            except ValueError:
+                if flags["100_2"] is True:
+                    raise
+                position = None
+            if position is not None:
+                latest_locations[probe_id] = position
             if flags["100_2"] is not True:
                 continue
             evidence = evidence_for_day(record)
             if evidence is None:
                 inconsistent.append(f"{key} ({day.isoformat()})")
                 continue
-            events.setdefault(probe_id, []).append((day, evidence, record))
+            events.setdefault(probe_id, []).append((day, evidence, position))
         available.append(day.isoformat())
 
     if not available:
@@ -224,22 +251,23 @@ def build_feed(data_dir: Path, start: date, end: date):
 
     rows = []
     for probe_id, observations in sorted(events.items()):
-        if len(observations) < MINIMUM_DISTINCT_DAYS:
+        # Only report a location with two independently qualifying days.
+        position = latest_locations[probe_id]
+        at_position = [item for item in observations if item[2] == position]
+        if len(at_position) < MINIMUM_DISTINCT_DAYS:
             continue
-        # The first qualifying day determines date_detected. Use the reported
-        # coordinates and the measured RTT from the LAST qualifying day so the
-        # disputed coordinates and supporting evidence refer to the same day.
-        first_day = observations[0][0]  # days read in ascending order
-        latest_day, latest_evidence, latest_record = observations[-1]
-        latitude, longitude = reported_coordinates(probe_id, latest_day, latest_record)
+        first_day = at_position[0][0]
+        # Across qualifying days, minimize RTT and pick the earlier day on ties.
+        evidence_day, evidence, (latitude, longitude) = min(
+            at_position, key=lambda item: (float(item[1]["rtt_ms"]), item[0], evidence_key(item[1]))
+        )
         rows.append({
             "probe": probe_id,
             "source": SOURCE,
             "source_email": SOURCE_EMAIL,
-            "description": description_for(latest_evidence),
-            # First confirmed qualifying UTC day, at UTC midnight. The website
-            # summaries don't retain the exact timestamp of each ping.
-            "date_detected": int(datetime.combine(first_day, datetime.min.time(), timezone.utc).timestamp()),
+            "description": description_for(evidence, evidence_day, first_day),
+            # UTC midnight of the date of the RTT printed in the description.
+            "date_detected": int(datetime.combine(evidence_day, datetime.min.time(), timezone.utc).timestamp()),
             "lat": latitude,
             "lon": longitude,
         })
